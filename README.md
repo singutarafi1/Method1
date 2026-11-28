@@ -43,6 +43,11 @@ A: Typically Android will detect bootloops and boot you into Safe Mode, otherwis
      - [KernelSU](https://github.com/tiann/KernelSU/releases/latest)
      - [KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases/latest)
      - [KowSU](https://github.com/KOWX712/KernelSU/releases/latest)
+     - [SukiSU Nova](https://github.com/SukiSU-Nova/SukiSU-Nova/releases/latest)
+
+> Managers are detected by their `ksud` binary, so it makes no difference whether
+> they ship it as `libksud.so` (KernelSU, KernelSU-Next, KowSU) or under a
+> randomized name to hide from app scanners (SukiSU Nova).
 
 > If you have a custom KernelSU fork for a specific manufacturer, please make a pull request to add it here.
 
@@ -50,7 +55,7 @@ A: Typically Android will detect bootloops and boot you into Safe Mode, otherwis
 
 - Flash custom `.ko` modules (and re-flash / remove them) through the SU manager
 - Start on Boot
-- Automatic soft reboot (if `late-load --soft-reboot` supported by your SU Manager)
+- Automatic soft reboot (if `ksud soft-reboot` supported by your SU Manager)
 - RO Partition Protection
 - Disable all KernelSU modules, to recover from a broken one
 - Shizuku not needed — regain root without WiFi!

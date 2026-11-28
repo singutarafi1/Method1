@@ -94,6 +94,12 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
+      - name: Resolve app version
+        id: version
+        run: |
+          version=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+          echo "name=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Build DFRoot APK
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -111,9 +117,11 @@ jobs:
             app/build/outputs/apk/debug/DFRoot_*.apk
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
+          # tag pushes use their tag, branch pushes publish v<versionName>
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.version.outputs.name) }}
           generate_release_notes: true
           files: |
             app/build/outputs/apk/release/DFRoot_*.apk

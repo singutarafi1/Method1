@@ -178,7 +178,8 @@ public class ModuleAgent {
      * Used when the device rebooted and DFRoot has not run the exploit yet.
      */
     public static boolean startAgentViaSu() {
-        String[] candidates = {"/system/bin/su", "/system/xbin/su", "/debug_ramdisk/su", "su"};
+        String[] candidates = {"/system/bin/su", "/system/xbin/su", "/debug_ramdisk/su",
+                "/data/adb/ksu/bin/su", "su"};
         String[] commands = {
                 "setsid " + BOOTSTRAP + " --agent >/dev/null 2>&1 &",
                 BOOTSTRAP + " --agent >/dev/null 2>&1 &"

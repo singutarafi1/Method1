@@ -14,6 +14,14 @@
 #define PREFS_PATH "/data/user_de/0/df.root/shared_prefs/dfroot.xml"
 #define MODULES_DIR "/data/adb/modules"
 
+/* Where the installed SU manager keeps its ksud, most specific first: KernelSU,
+ * KernelSU-Next and KowSU install /data/adb/ksud, SukiSU (Nova/Ultra) uses the
+ * ksu data dir. */
+static const char *const KSUD_BINS[] = {
+    KSUD,
+    "/data/adb/ksu/bin/ksud",
+};
+
 /* Implemented in agent.c: the root side job runner used by the app to flash
  * custom .ko modules (and to re-flash / remove them). */
 void dfroot_agent_loop(void);
@@ -170,6 +178,18 @@ static int run_ctx(const char *ctx, char *const argv[])
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* ksud soft-reboot, using whichever copy the SU manager installed. */
+static int run_soft_reboot(void)
+{
+    for (size_t i = 0; i < sizeof(KSUD_BINS) / sizeof(KSUD_BINS[0]); i++) {
+        if (access(KSUD_BINS[i], X_OK) != 0)
+            continue;
+        if (run_ctx("u:r:ksu:s0", (char *[]){ (char *)KSUD_BINS[i], "soft-reboot", NULL }) == 0)
+            return 0;
+    }
+    return -1;
+}
+
 static void touch(const char *path)
 {
     int fd = open(path, O_CREAT | O_WRONLY, 0666);
@@ -251,7 +271,7 @@ int main(int argc, char **argv)
         touch("/dev/dfm6");
         if (soft_reboot) {
             while (late_load_running()) sleep(1);
-            run_ctx("u:r:ksu:s0", (char *[]){ KSUD, "soft-reboot", NULL });
+            run_soft_reboot();
         }
     } else {
         touch("/dev/dfme2");
