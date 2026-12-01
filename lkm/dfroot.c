@@ -28,7 +28,7 @@ static __nocfi void patch_fn_ret_zero(void *fn)
     addrs[1] = (u8 *)fn + 4;
     addrs[2] = (u8 *)fn + 8;
 
-    insns[0] = 0xD503245F;  // BTI C  (valid landing pad, NOP when BTI not enforced)
+    insns[0] = 0xD503245F;  // BTI C
     insns[1] = 0xD2800000;  // MOV x0, #0
     insns[2] = 0xD65F03C0;  // RET
 
@@ -52,15 +52,13 @@ static int __nocfi __init dfroot_init(void)
     void *info;
     int ret;
 
-    // UMH command to run
     static const char sh[] = "/system/bin/sh";
-    static const char bootstrap[] = "/data/user_de/0/df.root/bootstrap";
+    static const char bootstrap[] = "/data/local/tmp/bootstrap";
     static char cmd[512];
     static char *envp[] = { "PATH=/system/bin", NULL };
     static char *argv[] = { (char *)sh, "-c", cmd, NULL };
     snprintf(cmd, sizeof(cmd), "touch /dev/dfm0; echo -n 'u:r:init:s0' > /proc/self/attr/exec; exec %s", bootstrap);
 
-    // Symbol finder
     kln_kp = (struct kprobe){ .symbol_name = "kallsyms_lookup_name" };
     if (register_kprobe(&kln_kp) < 0) {
         pr_err("dfroot: kallsyms_lookup_name not found\n");
@@ -77,9 +75,6 @@ static int __nocfi __init dfroot_init(void)
 
     mkln = (module_kallsyms_lookup_name_t)get_addr("module_kallsyms_lookup_name");
 
-    // Invalidate page_cache for crash_dump64
-    // NOTE: this can cause issues if a process is currently executing
-    //   crash_dump64. We may want to revert to manual restore patching
     kern_path_fn  = (kern_path_t) get_addr("kern_path");
     invalidate_fn = (invalidate_t)get_addr("invalidate_inode_pages2");
     path_put_fn   = (path_put_t)  get_addr("path_put");
@@ -94,7 +89,6 @@ static int __nocfi __init dfroot_init(void)
         pr_info("dfroot: cleared page cache for crash_dump64\n");
     }
 
-    // Disable SELinux
     selinux_state = (bool *)get_addr("selinux_state");
     if (!selinux_state) {
         pr_err("dfroot: selinux_state not found\n");
@@ -103,9 +97,6 @@ static int __nocfi __init dfroot_init(void)
     WRITE_ONCE(*selinux_state, false);
     pr_info("dfroot: selinux_state permissive\n");
 
-    // Some kernels ship CONFIG_SECURITY_SELINUX_DEVELOP=n, so the selinux_state
-    // write above is a no-op there — patch the SELinux checks themselves instead
-    // (both: most denials surface through the noaudit path first).
     if (READ_ONCE(*selinux_state)) {
         avc_fn = (void *)get_addr("avc_has_perm");
         if (!avc_fn)
@@ -124,7 +115,6 @@ static int __nocfi __init dfroot_init(void)
         }
     }
 
-    // Oppo/OnePlus
     oplus_exe_fn = (void *)(mkln ? mkln("oplus_exe_block_ret_handler") : 0);
     if (!oplus_exe_fn)
         pr_err("dfroot: oplus_exe_block_ret_handler not found, skipping\n");
@@ -141,7 +131,6 @@ static int __nocfi __init dfroot_init(void)
         pr_info("dfroot: oplus_root_check_post_handler patched\n");
     }
 
-    // Samsung
     defex_enforce_fn = (void *)get_addr("task_defex_enforce");
     if (!defex_enforce_fn)
         pr_err("dfroot: task_defex_enforce not found, skipping\n");
@@ -158,7 +147,6 @@ static int __nocfi __init dfroot_init(void)
         pr_info("dfroot: task_defex_user_exec patched\n");
     }
 
-    // Run UMH command
     umh_setup = (umh_setup_t)get_addr("call_usermodehelper_setup");
     umh_exec  = (umh_exec_t)get_addr("call_usermodehelper_exec");
     if (!umh_setup || !umh_exec) {
@@ -172,20 +160,14 @@ static int __nocfi __init dfroot_init(void)
         pr_err("dfroot: usermodehelper_setup: returned NULL\n");
         return -EINVAL;
     }
-    // bypass CONFIG_STATIC_USERMODEHELPER_PATH="" overriding path to ""
     ((struct subprocess_info *)info)->path = sh;
 
     ret = umh_exec(info, UMH_WAIT_EXEC);
     pr_info("dfroot: usermodehelper_exec returned %d\n", ret);
-    
-    /* intentionally fail init to unload immediately; avoids triggering
-     * mrdump module-loaded callbacks on MTK devices */
+
     return -ENODEV;
 }
 
-/* some kernels' cfi_init walks both __cfi_jt_init_module and __cfi_jt_cleanup_module
- * at load time; without a module_exit, the cleanup_module CFI jump table entry is
- * absent and cfi_init crashes in strcmp */
 static void __exit dfroot_exit(void) {}
 
 module_init(dfroot_init);
