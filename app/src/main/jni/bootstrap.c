@@ -1,91 +1,27 @@
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define BLKROSET   0x125d
-#define KSUD_STAGE "/data/user_de/0/df.root/ksud"
-#define KSUD       "/data/adb/ksud"
-#define PREFS_PATH "/data/user_de/0/df.root/shared_prefs/dfroot.xml"
-#define MODULES_DIR "/data/adb/modules"
+#define BLKROSET    0x125d
+#define SOCK_PATH   "/dev/.sm_root_sock"
+#define CMD_STOP    0xFFFFFFFFU
 
-/* Where the installed SU manager keeps its ksud, most specific first: KernelSU,
- * KernelSU-Next and KowSU install /data/adb/ksud, SukiSU (Nova/Ultra) uses the
- * ksu data dir. */
-static const char *const KSUD_BINS[] = {
-    KSUD,
-    "/data/adb/ksu/bin/ksud",
-};
-
-/* Implemented in agent.c: the root side job runner used by the app to flash
- * custom .ko modules (and to re-flash / remove them). */
-void dfroot_agent_loop(void);
-
-static int pref_true(const char *buf, const char *key)
+static void touch(const char *path)
 {
-    char needle[64];
-    snprintf(needle, sizeof(needle), "name=\"%s\"", key);
-    char *p = strstr(buf, needle);
-    if (!p) return 0;
-    char *tag_end = strchr(p, '>');
-    char *v = strstr(p, "value=\"true\"");
-    return v && tag_end && v < tag_end;
-}
-
-static int read_prefs(char *su_manager, size_t su_manager_size, int *soft_reboot,
-                      int *disable_modules)
-{
-    int fd = open(PREFS_PATH, O_RDONLY);
-    if (fd < 0) return -1;
-
-    char buf[4096];
-    int n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return -1;
-    buf[n] = '\0';
-
-    char *p = strstr(buf, "name=\"su_manager\">");
-    if (!p) return -1;
-    p += strlen("name=\"su_manager\">");
-    char *end = strchr(p, '<');
-    if (!end) return -1;
-    size_t len = end - p;
-    if (len == 0 || len >= su_manager_size) return -1;
-    memcpy(su_manager, p, len);
-    su_manager[len] = '\0';
-
-    *soft_reboot = pref_true(buf, "soft_reboot");
-    *disable_modules = pref_true(buf, "disable_modules");
-
-    return 0;
-}
-
-static int adopt_zygote_env(void)
-{
-    FILE *f = popen("pidof zygote64 zygote", "r");
-    if (!f) return -1;
-    int pid = 0;
-    fscanf(f, "%d", &pid);
-    pclose(f);
-    if (!pid) return -1;
-
-    char path[32];
-    snprintf(path, sizeof(path), "/proc/%d/environ", pid);
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    static char buf[16384];
-    int n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return -1;
-    buf[n] = '\0';
-    for (char *p = buf, *end = buf + n; p < end; p += strlen(p) + 1)
-        putenv(p);
-    return 0;
+    int fd = open(path, O_CREAT | O_WRONLY, 0666);
+    if (fd >= 0)
+        close(fd);
 }
 
 static int should_ro(const char *name)
@@ -100,11 +36,11 @@ static int should_ro(const char *name)
     return 0;
 }
 
-static int set_partitions_ro(void)
+static void set_partitions_ro(void)
 {
     DIR *dir = opendir("/dev/block/by-name");
     if (!dir)
-        return -1;
+        return;
 
     struct dirent *ent;
     while ((ent = readdir(dir))) {
@@ -125,157 +61,265 @@ static int set_partitions_ro(void)
         }
         close(fd);
     }
-
     closedir(dir);
-    return 0;
 }
 
-static int late_load_running(void)
+static ssize_t read_full(int fd, void *buf, size_t len)
 {
-    DIR *d = opendir("/proc");
-    if (!d)
-        return 0;
-    struct dirent *e;
-    char path[64], buf[256];
-    int found = 0;
-    while ((e = readdir(d)) != NULL) {
-        char *end;
-        strtol(e->d_name, &end, 10);
-        if (*end) continue;
-        snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        int n = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-        if (n <= 0) continue;
-        buf[n] = '\0';
-        for (int i = 0; i < n; i++)
-            if (!buf[i]) buf[i] = ' ';
-        if (strstr(buf, "ksud") && strstr(buf, "late-load")) {
-            found = 1;
-            break;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, (char *)buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
         }
+        if (n == 0) break;
+        off += (size_t)n;
     }
-    closedir(d);
-    return found;
+    return (ssize_t)off;
 }
 
-static int run_ctx(const char *ctx, char *const argv[])
+static ssize_t write_full(int fd, const void *buf, size_t len)
 {
-    pid_t pid = fork();
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        if (ctx) {
-            int fd = open("/proc/self/attr/exec", O_WRONLY);
-            if (fd >= 0) { write(fd, ctx, strlen(ctx)); close(fd); }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, (const char *)buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
         }
-        execv(argv[0], argv);
-        _exit(127);
+        off += (size_t)n;
     }
-    int status;
-    waitpid(pid, &status, 0);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return (ssize_t)off;
 }
 
-/* ksud soft-reboot, using whichever copy the SU manager installed. */
-static int run_soft_reboot(void)
+static int run_server(void)
 {
-    for (size_t i = 0; i < sizeof(KSUD_BINS) / sizeof(KSUD_BINS[0]); i++) {
-        if (access(KSUD_BINS[i], X_OK) != 0)
-            continue;
-        if (run_ctx("u:r:ksu:s0", (char *[]){ (char *)KSUD_BINS[i], "soft-reboot", NULL }) == 0)
-            return 0;
-    }
-    return -1;
-}
-
-static void touch(const char *path)
-{
-    int fd = open(path, O_CREAT | O_WRONLY, 0666);
-    if (fd >= 0)
-        close(fd);
-}
-
-/* Mark every installed module disabled before ksud runs. A broken module
- * otherwise loads on the next boot and bootloops the device. */
-static int disable_modules(void)
-{
-    DIR *dir = opendir(MODULES_DIR);
-    if (!dir)
-        return -1;
-
-    struct dirent *ent;
-    while ((ent = readdir(dir))) {
-        if (ent->d_name[0] == '.')
-            continue;
-        char path[256];
-        snprintf(path, sizeof(path), MODULES_DIR "/%s/disable", ent->d_name);
-        touch(path);
-    }
-    closedir(dir);
-    return 0;
-}
-
-/* Start the root agent in the background.  It stays alive after this process
- * exits and serves module flashing requests coming from the DFRoot app. */
-static void start_agent(void)
-{
-    pid_t pid = fork();
-    if (pid < 0)
-        return;
-    if (pid == 0) {
-        setsid();
-        dfroot_agent_loop();
-        _exit(0);
-    }
-}
-
-int main(int argc, char **argv)
-{
-    /* `bootstrap --agent` runs only the job loop; used to (re)start the agent
-     * through `su` when the app talks to it after a reboot. */
-    if (argc > 1 && !strcmp(argv[1], "--agent")) {
-        dfroot_agent_loop();
-        return 0;
-    }
-
-    start_agent();
-
     touch("/dev/dfm1");
-    char su_manager[256];
-    int soft_reboot, disable_mods;
-    if (read_prefs(su_manager, sizeof(su_manager), &soft_reboot, &disable_mods) != 0) {
+    set_partitions_ro();
+    touch("/dev/dfm3");
+
+    pid_t pid = fork();
+    if (pid < 0) {
         touch("/dev/dfme0");
         return 1;
     }
+    if (pid > 0)
+        return 0;
 
-    touch("/dev/dfm2");
-    if (adopt_zygote_env())
-        touch("/dev/dfmw0");
+    setsid();
+    chdir("/");
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGPIPE, SIG_IGN);
 
-    touch("/dev/dfm3");
-    if (set_partitions_ro())
-        touch("/dev/dfmw1");
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, 0);
+        dup2(devnull, 1);
+        dup2(devnull, 2);
+        if (devnull > 2) close(devnull);
+    }
 
-    if (disable_mods) {
-        touch("/dev/dfm4");
-        if (disable_modules()) {
-            touch("/dev/dfme1");
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv < 0) {
+        touch("/dev/dfme1");
+        _exit(1);
+    }
+
+    unlink(SOCK_PATH);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, SOCK_PATH, sizeof(addr.sun_path) - 1);
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        touch("/dev/dfme1");
+        _exit(1);
+    }
+    chmod(SOCK_PATH, 0666);
+
+    if (listen(srv, 16) < 0) {
+        touch("/dev/dfme1");
+        _exit(1);
+    }
+
+    /* Signal exp.c that root daemon is live so exp.c restores libc++.so immediately */
+    touch("/dev/dfm6");
+
+    for (;;) {
+        int conn = accept(srv, NULL, NULL);
+        if (conn < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        uint32_t cmd_len = 0;
+        struct iovec iov = { .iov_base = &cmd_len, .iov_len = sizeof(cmd_len) };
+        char cmsg_buf[CMSG_SPACE(sizeof(int) * 3)];
+        memset(cmsg_buf, 0, sizeof(cmsg_buf));
+
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf;
+        msg.msg_controllen = sizeof(cmsg_buf);
+
+        ssize_t rn = recvmsg(conn, &msg, 0);
+        if (rn != sizeof(cmd_len)) {
+            close(conn);
+            continue;
+        }
+
+        int fds[3] = { -1, -1, -1 };
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+                cm->cmsg_len >= CMSG_LEN(sizeof(int) * 3)) {
+                memcpy(fds, CMSG_DATA(cm), sizeof(int) * 3);
+            }
+        }
+
+        if (cmd_len == CMD_STOP) {
+            for (int i = 0; i < 3; i++) if (fds[i] >= 0) close(fds[i]);
+            int32_t ok = 0;
+            write_full(conn, &ok, sizeof(ok));
+            close(conn);
+            unlink(SOCK_PATH);
+            break;
+        }
+
+        if (fds[0] < 0 || fds[1] < 0 || fds[2] < 0 || cmd_len > 65536) {
+            for (int i = 0; i < 3; i++) if (fds[i] >= 0) close(fds[i]);
+            close(conn);
+            continue;
+        }
+
+        char *cmd = NULL;
+        if (cmd_len > 0) {
+            cmd = malloc(cmd_len + 1);
+            if (!cmd || read_full(conn, cmd, cmd_len) != (ssize_t)cmd_len) {
+                free(cmd);
+                for (int i = 0; i < 3; i++) close(fds[i]);
+                close(conn);
+                continue;
+            }
+            cmd[cmd_len] = '\0';
+        }
+
+        pid_t cpid = fork();
+        if (cpid == 0) {
+            dup2(fds[0], 0);
+            dup2(fds[1], 1);
+            dup2(fds[2], 2);
+            for (int i = 0; i < 3; i++) {
+                if (fds[i] > 2) close(fds[i]);
+            }
+            close(conn);
+            close(srv);
+
+            setenv("PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin", 1);
+            if (cmd)
+                execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
+            else
+                execl("/system/bin/sh", "sh", (char *)NULL);
+            _exit(127);
+        }
+
+        for (int i = 0; i < 3; i++) close(fds[i]);
+        free(cmd);
+
+        int32_t exit_code = 1;
+        if (cpid > 0) {
+            int status = 0;
+            if (waitpid(cpid, &status, 0) > 0) {
+                exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : (128 + WTERMSIG(status));
+            }
+        }
+        write_full(conn, &exit_code, sizeof(exit_code));
+        close(conn);
+    }
+
+    close(srv);
+    _exit(0);
+}
+
+static int run_client(int argc, char **argv)
+{
+    uint32_t cmd_len = 0;
+    const char *cmd = NULL;
+
+    if (argc >= 2 && !strcmp(argv[1], "--stop")) {
+        cmd_len = CMD_STOP;
+    } else if (argc >= 3 && !strcmp(argv[1], "-c")) {
+        cmd = argv[2];
+        cmd_len = (uint32_t)strlen(cmd);
+    } else if (argc >= 2) {
+        cmd = argv[1];
+        cmd_len = (uint32_t)strlen(cmd);
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return 1;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, SOCK_PATH, sizeof(addr.sun_path) - 1);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        fprintf(stderr, "temp-root daemon not active (%s)\n", strerror(errno));
+        close(fd);
+        return 1;
+    }
+
+    struct iovec iov = { .iov_base = &cmd_len, .iov_len = sizeof(cmd_len) };
+    char cmsg_buf[CMSG_SPACE(sizeof(int) * 3)];
+    memset(cmsg_buf, 0, sizeof(cmsg_buf));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf;
+    msg.msg_controllen = sizeof(cmsg_buf);
+
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int) * 3);
+    int fds[3] = { 0, 1, 2 };
+    memcpy(CMSG_DATA(cm), fds, sizeof(fds));
+
+    if (sendmsg(fd, &msg, 0) < 0) {
+        perror("sendmsg");
+        close(fd);
+        return 1;
+    }
+
+    if (cmd && cmd_len > 0 && cmd_len != CMD_STOP) {
+        if (write_full(fd, cmd, cmd_len) != (ssize_t)cmd_len) {
+            perror("write cmd");
+            close(fd);
             return 1;
         }
     }
 
-    touch("/dev/dfm5");    
-    if (run_ctx(NULL, (char *[]){ KSUD_STAGE, "late-load", "--package-name", su_manager, NULL }) == 0) {
-        touch("/dev/dfm6");
-        if (soft_reboot) {
-            while (late_load_running()) sleep(1);
-            run_soft_reboot();
-        }
-    } else {
-        touch("/dev/dfme2");
+    int32_t exit_code = 1;
+    if (read_full(fd, &exit_code, sizeof(exit_code)) != sizeof(exit_code)) {
+        close(fd);
+        return 1;
     }
-        
-    return 0;
+
+    close(fd);
+    return (int)exit_code;
+}
+
+int main(int argc, char **argv)
+{
+    if (getuid() == 0 && argc == 1)
+        return run_server();
+    return run_client(argc, argv);
 }
