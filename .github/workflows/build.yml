@@ -84,11 +84,20 @@ jobs:
 
       - name: Extract Standalone Method 1 Binaries
         run: |
-          mkdir -p dist
+          mkdir -p dist dex_build
           APK_FILE=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
           unzip -p "$APK_FILE" lib/arm64-v8a/libdfroot.so > dist/libdfroot.so
           unzip -p "$APK_FILE" lib/arm64-v8a/libbootstrap.so > dist/bootstrap
-          unzip -p "$APK_FILE" classes.dex > dist/df.dex
+
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ANDROID_JAR=$(find "$SDK_DIR/platforms" -name "android.jar" | sort -V | tail -n 1)
+          D8_BIN=$(find "$SDK_DIR/build-tools" -name "d8" | sort -V | tail -n 1)
+
+          javac --release 11 -cp "$ANDROID_JAR" -d dex_build \
+            app/src/main/java/df/root/IReporter.java \
+            app/src/main/java/df/root/ExploitRunner.java
+          "$D8_BIN" --min-api 28 --output dist dex_build/df/root/*.class
+          mv dist/classes.dex dist/df.dex
           ls -lh dist/
 
       - name: Upload SMTool Method 1 Binaries
