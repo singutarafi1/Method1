@@ -67,6 +67,16 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      - name: Create signing config for build.gradle.kts
+        run: |
+          keytool -genkeypair -v -keystore keystore.jks -alias smtool -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=SMTool, OU=MobileAnswer, O=ZarNi, L=Monywa, ST=Sagaing, C=MM"
+          cat << 'EOF' > signing.properties
+          KEYSTORE_FILE=../keystore.jks
+          KEYSTORE_PASSWORD=android
+          KEY_ALIAS=smtool
+          KEY_PASSWORD=android
+          EOF
+
       - uses: gradle/actions/setup-gradle@v6
 
       - name: Build DFRoot Debug APK
